@@ -405,7 +405,8 @@ public class PhobiaChallengeMod implements ModInitializer {
             if (!ServerPlayNetworking.canSend(p, PhobiaNet.State.ID)) continue;
             PlayerPhobiaState state = PLAYER_STATES.get(p.getUuid());
             List<String> names = state == null ? List.of() : state.activePhobias.stream()
-                    .map(ph -> ph.name() + "\t" + ph.shortHint() + "\t" + ph.description()).toList();
+                    .map(ph -> ph.name() + "\t" + ph.shortHint() + "\t" + ph.description() + "\t"
+                            + Math.min(100, state.panicTicksByPhobiaId.getOrDefault(ph.id(), 0) * 100 / globalMaxPanicTicks)).toList();
             ServerPlayNetworking.send(p, new PhobiaNet.State(globalMode.ordinal(), globalHudPosition.ordinal(),
                     globalMaxPanicTicks / 20, globalNextPhobiaTimer / 20, globalIntervalTicks / 20, changedBy, names));
         }
@@ -660,7 +661,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         }
 
         // 3. Приватный пакетный Sidebar (каждый игрок видит только свой список без записи в мир)
-        if (globalHudPosition == HudPosition.SIDEBAR) {
+        if (globalHudPosition == HudPosition.SIDEBAR && !ServerPlayNetworking.canSend(player, PhobiaNet.State.ID)) {
             if (globalNextPhobiaTimer % 10 == 0) {
                 sendPrivateSidebarPackets(player, state, timerStr);
             }
