@@ -61,6 +61,9 @@ import java.nio.file.Path;
 import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
+import net.minecraft.network.packet.s2c.play.PlaySoundS2CPacket;
+import net.minecraft.registry.entry.RegistryEntry;
+import net.minecraft.sound.SoundEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -371,6 +374,12 @@ public class PhobiaChallengeMod implements ModInitializer {
         ServerPlayNetworking.send(viewer, new PhobiaNet.Inspect(target.getName().getString(), entries));
     }
 
+    /** Звук только для одного игрока. */
+    private static void playSoundTo(ServerPlayerEntity p, SoundEvent sound, float volume, float pitch) {
+        p.networkHandler.sendPacket(new PlaySoundS2CPacket(RegistryEntry.of(sound), SoundCategory.MASTER,
+                p.getX(), p.getY(), p.getZ(), volume, pitch, 0L));
+    }
+
     private void changeSeconds(int delta) {
         int sec = Math.max(MIN_PANIC_SECONDS, Math.min(MAX_PANIC_SECONDS, globalMaxPanicTicks / 20 + delta));
         globalMaxPanicTicks = sec * 20;
@@ -526,9 +535,7 @@ public class PhobiaChallengeMod implements ModInitializer {
                 int newBucket = currentTicks / 40;
 
                 if (prevBucket != newBucket || currentTicks == tickDelta) {
-                    player.playSoundToPlayer(
-                            SoundEvents.ENTITY_WARDEN_HEARTBEAT,
-                            SoundCategory.MASTER,
+                    playSoundTo(player, SoundEvents.ENTITY_WARDEN_HEARTBEAT,
                             0.8f,
                             1.0f + (currentTicks / (float) globalMaxPanicTicks) * 0.5f
                     );
@@ -588,7 +595,7 @@ public class PhobiaChallengeMod implements ModInitializer {
                 // Моментальный выстрел в стратосферу на ~100 блоков вверх с синхронизацией пакета скорости
                 player.setVelocity(player.getVelocity().x, 5.2, player.getVelocity().z);
                 player.networkHandler.sendPacket(new EntityVelocityUpdateS2CPacket(player));
-                player.playSoundToPlayer(SoundEvents.ENTITY_FIREWORK_ROCKET_LAUNCH, SoundCategory.MASTER, 1.0f, 0.7f);
+                playSoundTo(player, SoundEvents.ENTITY_FIREWORK_ROCKET_LAUNCH, 1.0f, 0.7f);
             }
             case LAUNCH_UP -> {
                 player.addVelocity(0, 2.2, 0);
@@ -778,7 +785,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         announceToOthers(player, chosen);
 
         if (announce) {
-            player.playSoundToPlayer(SoundEvents.ENTITY_ELDER_GUARDIAN_CURSE, SoundCategory.MASTER, 0.7f, 1.2f);
+            playSoundTo(player, SoundEvents.ENTITY_ELDER_GUARDIAN_CURSE, 0.7f, 1.2f);
             player.sendMessage(Text.literal("==========================================").formatted(Formatting.DARK_RED), false);
             player.sendMessage(Text.literal("⚠ ВАША НОВАЯ ФОБИЯ: ").formatted(Formatting.RED, Formatting.BOLD)
                     .append(Text.literal(chosen.name()).formatted(Formatting.YELLOW, Formatting.BOLD)), false);
@@ -823,7 +830,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             }
         }
         if (reopenMenu && sender != null) {
-            sender.playSoundToPlayer(SoundEvents.UI_BUTTON_CLICK.value(), SoundCategory.MASTER, 0.6f, 1.2f);
+            playSoundTo(sender, SoundEvents.UI_BUTTON_CLICK.value(), 0.6f, 1.2f);
             sendMainMenu(sender);
         }
     }
@@ -849,7 +856,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             }
         }
         if (sender != null) {
-            sender.playSoundToPlayer(SoundEvents.UI_BUTTON_CLICK.value(), SoundCategory.MASTER, 0.6f, 1.2f);
+            playSoundTo(sender, SoundEvents.UI_BUTTON_CLICK.value(), 0.6f, 1.2f);
             sendMainMenu(sender);
         }
     }
@@ -863,7 +870,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             }
         }
         if (sender != null) {
-            sender.playSoundToPlayer(SoundEvents.UI_BUTTON_CLICK.value(), SoundCategory.MASTER, 0.6f, 1.2f);
+            playSoundTo(sender, SoundEvents.UI_BUTTON_CLICK.value(), 0.6f, 1.2f);
             sendMainMenu(sender);
         }
     }
@@ -926,7 +933,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         }
 
         sliderRow.append(Text.literal("] ").formatted(Formatting.DARK_GRAY))
-                .append(makeClickableButton("[+1с]", "/phobia time slider " + plus1, Formatting.GREEN, "Уменьшить на 1 секунду"))
+                .append(makeClickableButton("[+1с]", "/phobia time slider " + plus1, Formatting.GREEN, "Увеличить на 1 секунду"))
                 .append(Text.literal(" "))
                 .append(makeClickableButton("[+10с»]", "/phobia time slider " + plus10, Formatting.DARK_GREEN, "Увеличить на 10 секунд"))
                 .append(Text.literal(" -> ").formatted(Formatting.GRAY))
