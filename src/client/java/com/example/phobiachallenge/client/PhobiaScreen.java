@@ -13,7 +13,7 @@ import java.util.List;
 
 /** Своё окно: тёмная панель и плоские кнопки, без стандартных кнопок Minecraft. */
 public class PhobiaScreen extends Screen {
-    private static final int W = 300, H = 220;
+    private static final int W = 300, H = 240;
     private static final int PANEL = 0xF0161821, HEADER = 0xFF8B1E2D, BUTTON = 0xFF2A2E3D,
             HOVER = 0xFF404660, ACTIVE = 0xFFC0394B, WHITE = 0xFFFFFFFF, GRAY = 0xFF9AA0B4, YELLOW = 0xFFFFD166;
 
@@ -22,6 +22,8 @@ public class PhobiaScreen extends Screen {
     }
 
     private final List<Btn> buttons = new ArrayList<>();
+
+    private int scroll = 0;
 
     public PhobiaScreen() {
         super(Text.literal("Меню фобий"));
@@ -61,18 +63,34 @@ public class PhobiaScreen extends Screen {
         button(ctx, mouseX, mouseY, x + 206, y + 68, 40, "+1", PhobiaNet.PLUS1, false);
         button(ctx, mouseX, mouseY, x + 250, y + 68, 40, "+10", PhobiaNet.PLUS10, false);
 
-        button(ctx, mouseX, mouseY, x + 10, y + 92, 138, "Выдать всем фобию", PhobiaNet.ADD, false);
-        button(ctx, mouseX, mouseY, x + 152, y + 92, 138, "Удалить все фобии", PhobiaNet.CLEAR, false);
+        label(ctx, "Интервал", x + 10, y + 92);
+        button(ctx, mouseX, mouseY, x + 70, y + 88, 40, "-1м", PhobiaNet.INT_MINUS60, false);
+        button(ctx, mouseX, mouseY, x + 114, y + 88, 40, "-30с", PhobiaNet.INT_MINUS30, false);
+        ctx.drawCenteredTextWithShadow(textRenderer, String.format("%d:%02d", s.intervalSec() / 60, s.intervalSec() % 60), x + 180, y + 92, YELLOW);
+        button(ctx, mouseX, mouseY, x + 206, y + 88, 40, "+30с", PhobiaNet.INT_PLUS30, false);
+        button(ctx, mouseX, mouseY, x + 250, y + 88, 40, "+1м", PhobiaNet.INT_PLUS60, false);
+
+        button(ctx, mouseX, mouseY, x + 10, y + 112, 138, "Выдать всем фобию", PhobiaNet.ADD, false);
+        button(ctx, mouseX, mouseY, x + 152, y + 112, 138, "Удалить все фобии", PhobiaNet.CLEAR, false);
 
         String timer = String.format("%02d:%02d", s.timerSec() / 60, s.timerSec() % 60);
-        label(ctx, "Новая фобия через " + timer, x + 10, y + 116);
-        label(ctx, "Ваши фобии (" + s.phobias().size() + "):", x + 10, y + 130);
+        label(ctx, "Новая фобия через " + timer, x + 10, y + 136);
+        label(ctx, "Ваши фобии (" + s.phobias().size() + "):", x + 10, y + 150);
         int shown = Math.min(s.phobias().size(), 10);
+        String hovered = null;
+        scroll = Math.max(0, Math.min(scroll, s.phobias().size() - shown));
         for (int i = 0; i < shown; i++) {
-            ctx.drawTextWithShadow(textRenderer, s.phobias().get(i), x + 10 + (i / 5) * 145, y + 143 + (i % 5) * 11, WHITE);
+            String[] part = s.phobias().get(scroll + i).split("\t", 3);
+            int cx = x + 10 + (i / 5) * 145, cy = y + 163 + (i % 5) * 11;
+            boolean over = mouseX >= cx && mouseX < cx + 140 && mouseY >= cy && mouseY < cy + 11;
+            ctx.drawTextWithShadow(textRenderer, part[0], cx, cy, over ? YELLOW : WHITE);
+            if (over) hovered = part[1] + ". " + part[2];
         }
-        if (s.phobias().size() > shown) label(ctx, "и ещё " + (s.phobias().size() - shown), x + 10, y + 199);
-        if (!s.changedBy().isEmpty()) label(ctx, "Последнее изменение: " + s.changedBy(), x + 10, y + 209);
+        if (s.phobias().size() > shown) label(ctx, "Колесо мыши: ещё фобии", x + 10, y + 219);
+        if (!s.changedBy().isEmpty()) label(ctx, "Последнее изменение: " + s.changedBy(), x + 10, y + 229);
+        if (hovered != null) {
+            ctx.drawOrderedTooltip(textRenderer, textRenderer.wrapLines(Text.literal(hovered), 200), mouseX, mouseY);
+        }
     }
 
     private void label(DrawContext ctx, String text, int x, int y) {
@@ -97,6 +115,12 @@ public class PhobiaScreen extends Screen {
             }
         }
         return super.mouseClicked(click, doubled);
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double horizontal, double vertical) {
+        scroll = Math.max(0, scroll - (int) Math.signum(vertical) * 5);
+        return true;
     }
 
     @Override

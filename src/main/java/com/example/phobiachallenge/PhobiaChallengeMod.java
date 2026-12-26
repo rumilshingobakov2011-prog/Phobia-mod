@@ -92,6 +92,7 @@ public class PhobiaChallengeMod implements ModInitializer {
 
     // Глобальный синхронный таймер, этап и настройки сервера
     private static int globalTickCounter = 0;
+    private static int globalIntervalTicks = PHOBIA_INTERVAL_TICKS;
     private static int globalNextPhobiaTimer = PHOBIA_INTERVAL_TICKS;
     private static int globalTargetPhobiaCount = 1;
     private static int globalMaxPanicTicks = 30 * 20; // По умолчанию 30 сек
@@ -350,6 +351,10 @@ public class PhobiaChallengeMod implements ModInitializer {
             case PhobiaNet.PLUS10 -> changeSeconds(10);
             case PhobiaNet.ADD -> triggerNextWaveForAll(server);
             case PhobiaNet.CLEAR -> clearAllPhobiasForAll(server);
+            case PhobiaNet.INT_MINUS60 -> changeInterval(-60);
+            case PhobiaNet.INT_MINUS30 -> changeInterval(-30);
+            case PhobiaNet.INT_PLUS30 -> changeInterval(30);
+            case PhobiaNet.INT_PLUS60 -> changeInterval(60);
             default -> { return; }
         }
         changedBy = player.getName().getString();
@@ -380,6 +385,13 @@ public class PhobiaChallengeMod implements ModInitializer {
                 p.getX(), p.getY(), p.getZ(), volume, pitch, 0L));
     }
 
+    /** Как часто выдаётся новая фобия: от 30 секунд до 60 минут. Отсчёт начинается заново. */
+    private void changeInterval(int delta) {
+        int sec = Math.max(30, Math.min(3600, globalIntervalTicks / 20 + delta));
+        globalIntervalTicks = sec * 20;
+        globalNextPhobiaTimer = globalIntervalTicks;
+    }
+
     private void changeSeconds(int delta) {
         int sec = Math.max(MIN_PANIC_SECONDS, Math.min(MAX_PANIC_SECONDS, globalMaxPanicTicks / 20 + delta));
         globalMaxPanicTicks = sec * 20;
@@ -392,9 +404,10 @@ public class PhobiaChallengeMod implements ModInitializer {
         for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
             if (!ServerPlayNetworking.canSend(p, PhobiaNet.State.ID)) continue;
             PlayerPhobiaState state = PLAYER_STATES.get(p.getUuid());
-            List<String> names = state == null ? List.of() : state.activePhobias.stream().map(PhobiaEntry::name).toList();
+            List<String> names = state == null ? List.of() : state.activePhobias.stream()
+                    .map(ph -> ph.name() + "\t" + ph.shortHint() + "\t" + ph.description()).toList();
             ServerPlayNetworking.send(p, new PhobiaNet.State(globalMode.ordinal(), globalHudPosition.ordinal(),
-                    globalMaxPanicTicks / 20, globalNextPhobiaTimer / 20, changedBy, names));
+                    globalMaxPanicTicks / 20, globalNextPhobiaTimer / 20, globalIntervalTicks / 20, changedBy, names));
         }
     }
 
@@ -406,6 +419,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         data.setProperty("hud", globalHudPosition.name());
         data.setProperty("panic", String.valueOf(globalMaxPanicTicks));
         data.setProperty("timer", String.valueOf(globalNextPhobiaTimer));
+        data.setProperty("interval", String.valueOf(globalIntervalTicks));
         data.setProperty("count", String.valueOf(globalTargetPhobiaCount));
         Map<UUID, List<Integer>> all = new HashMap<>(SAVED);
         PLAYER_STATES.forEach((uuid, state) -> all.put(uuid, state.activePhobias.stream().map(PhobiaEntry::id).toList()));
@@ -429,6 +443,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             globalHudPosition = HudPosition.valueOf(data.getProperty("hud"));
             globalMaxPanicTicks = Integer.parseInt(data.getProperty("panic"));
             globalNextPhobiaTimer = Integer.parseInt(data.getProperty("timer"));
+            globalIntervalTicks = Integer.parseInt(data.getProperty("interval", String.valueOf(PHOBIA_INTERVAL_TICKS)));
             globalTargetPhobiaCount = Integer.parseInt(data.getProperty("count"));
             for (String key : data.stringPropertyNames()) {
                 if (!key.startsWith("player.")) continue;
@@ -445,6 +460,7 @@ public class PhobiaChallengeMod implements ModInitializer {
 
     private static void resetGlobalState() {
         globalTickCounter = 0;
+        globalIntervalTicks = PHOBIA_INTERVAL_TICKS;
         globalNextPhobiaTimer = PHOBIA_INTERVAL_TICKS;
         globalTargetPhobiaCount = 1;
         globalMaxPanicTicks = 30 * 20;
@@ -465,7 +481,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         // Общий синхронный таймер на 10 минут для всех игроков
         globalNextPhobiaTimer--;
         if (globalNextPhobiaTimer <= 0) {
-            globalNextPhobiaTimer = PHOBIA_INTERVAL_TICKS;
+            globalNextPhobiaTimer = globalIntervalTicks;
             triggerNextWaveForAll(server);
         }
 
@@ -598,7 +614,7 @@ public class PhobiaChallengeMod implements ModInitializer {
                 playSoundTo(player, SoundEvents.ENTITY_FIREWORK_ROCKET_LAUNCH, 1.0f, 0.7f);
             }
             case LAUNCH_UP -> {
-                player.addVelocity(0, 2.2, 0);
+                player.setVelocity(player.getVelocity().x, 3.5, player.getVelocity().z);
                 player.networkHandler.sendPacket(new EntityVelocityUpdateS2CPacket(player));
             }
         }
@@ -804,14 +820,14 @@ public class PhobiaChallengeMod implements ModInitializer {
             any.activePhobias.clear();
             any.panicTicksByPhobiaId.clear();
         }
-        globalNextPhobiaTimer = PHOBIA_INTERVAL_TICKS;
+        globalNextPhobiaTimer = globalIntervalTicks;
         for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
             PlayerPhobiaState state = PLAYER_STATES.get(p.getUuid());
             if (state != null) {
                 state.activePhobias.clear();
                 state.panicTicksByPhobiaId.clear();
             }
-            p.sendMessage(Text.literal("✔ Все фобии у всех игроков очищены, общий таймер сброшен на 10:00!").formatted(Formatting.GREEN), false);
+            p.sendMessage(Text.literal("✔ Все фобии у всех игроков очищены, общий таймер начат заново!").formatted(Formatting.GREEN), false);
         }
     }
 
@@ -896,7 +912,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         MutableText modeRow = Text.literal(" Режим: ").formatted(Formatting.GRAY)
                 .append(makeClickableButton("[Накопление]", "/phobia mode stack", globalMode == PhobiaMode.STACKING ? Formatting.GREEN : Formatting.DARK_GRAY, "Новые фобии добавляются к старым"))
                 .append(Text.literal(" "))
-                .append(makeClickableButton("[Замена]", "/phobia mode replace", globalMode == PhobiaMode.REPLACE ? Formatting.GREEN : Formatting.DARK_GRAY, "Каждые 10 мин старая фобия сбрасывается"));
+                .append(makeClickableButton("[Замена]", "/phobia mode replace", globalMode == PhobiaMode.REPLACE ? Formatting.GREEN : Formatting.DARK_GRAY, "При новой фобии старая сбрасывается"));
         player.sendMessage(modeRow, false);
 
         MutableText hudRow = Text.literal(" Шкала: ").formatted(Formatting.GRAY)
