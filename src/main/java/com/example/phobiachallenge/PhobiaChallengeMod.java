@@ -27,9 +27,6 @@ import net.minecraft.item.CrossbowItem;
 import net.minecraft.item.Item;
 import net.minecraft.item.Items;
 import net.minecraft.network.packet.s2c.play.EntityVelocityUpdateS2CPacket;
-import net.minecraft.network.packet.s2c.play.PlaySoundS2CPacket;
-import net.minecraft.registry.entry.RegistryEntry;
-import net.minecraft.sound.SoundEvent;
 import net.minecraft.network.packet.s2c.play.ScoreboardDisplayS2CPacket;
 import net.minecraft.network.packet.s2c.play.ScoreboardObjectiveUpdateS2CPacket;
 import net.minecraft.network.packet.s2c.play.ScoreboardScoreResetS2CPacket;
@@ -56,6 +53,14 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Box;
 import net.minecraft.world.World;
 import net.minecraft.world.biome.BiomeKeys;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.util.WorldSavePath;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import net.fabricmc.fabric.api.event.player.UseEntityCallback;
+import net.minecraft.util.ActionResult;
+import net.minecraft.util.Hand;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -158,6 +163,10 @@ public class PhobiaChallengeMod implements ModInitializer {
         boolean sidebarInitialized = false;
 
         PlayerPhobiaState(ServerPlayerEntity player) {
+            List<Integer> saved = SAVED.remove(player.getUuid());
+            if (saved != null) {
+                for (int id : saved) activePhobias.add(ALL_PHOBIAS.get(id - 1));
+            }
             this.bossBar = new ServerBossBar(
                     Text.literal("Шкала паники"),
                     BossBar.Color.RED,
@@ -175,6 +184,18 @@ public class PhobiaChallengeMod implements ModInitializer {
     public void onInitialize() {
         registerIncompatiblePairs();
         registerAllPhobias();
+        PhobiaNet.register();
+        UseEntityCallback.EVENT.register((user, world, hand, entity, hit) -> {
+            if (hand == Hand.MAIN_HAND && !user.isSpectator()
+                    && user instanceof ServerPlayerEntity viewer && entity instanceof ServerPlayerEntity target) {
+                showPhobias(viewer, target);
+            }
+            return ActionResult.PASS;
+        });
+        ServerPlayNetworking.registerGlobalReceiver(PhobiaNet.Action.ID, (payload, context) ->
+                handleAction(context.server(), context.player(), payload.id()));
+        ServerLifecycleEvents.SERVER_STARTED.register(this::load);
+        ServerLifecycleEvents.SERVER_STOPPING.register(this::save);
 
         // Сброс статического состояния при остановке сервера / выходе из одиночного мира
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> resetGlobalState());
@@ -206,7 +227,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             player.sendMessage(Text.literal("☠ [Фобии] Вы подключились к синхронному челленджу! Ваших фобий: ")
                     .formatted(Formatting.GOLD)
                     .append(Text.literal(String.valueOf(state.activePhobias.size())).formatted(Formatting.RED, Formatting.BOLD)), false);
-            player.sendMessage(Text.literal("Таймер общий, но страхи у каждого свои! Меню: /phobia")
+            player.sendMessage(Text.literal("Таймер общий, но страхи у каждого свои! Меню: правый Shift или /phobia")
                     .formatted(Formatting.GRAY), false);
         });
 
@@ -216,8 +237,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             if (state != null) {
                 state.bossBar.removePlayer(oldPlayer);
                 state.bossBar.addPlayer(newPlayer);
-                state.sidebarInitialized = false;
-                state.sentSidebarEntries.clear();
+                state.panicTicksByPhobiaId.clear();
                 state.lastCheckX = newPlayer.getX();
                 state.lastCheckZ = newPlayer.getZ();
                 state.hasLastCheckPos = true;
@@ -260,7 +280,6 @@ public class PhobiaChallengeMod implements ModInitializer {
                                     })))
                     // Админские подкоманды (только для операторов с уровнем прав 3 — ADMINS_CHECK)
                     .then(CommandManager.literal("time")
-                            .requires(CommandManager.requirePermissionLevel(CommandManager.ADMINS_CHECK))
                             .then(CommandManager.argument("seconds", IntegerArgumentType.integer(MIN_PANIC_SECONDS, MAX_PANIC_SECONDS))
                                     .executes(ctx -> {
                                         int sec = IntegerArgumentType.getInteger(ctx, "seconds");
@@ -275,7 +294,6 @@ public class PhobiaChallengeMod implements ModInitializer {
                                                 return 1;
                                             }))))
                     .then(CommandManager.literal("mode")
-                            .requires(CommandManager.requirePermissionLevel(CommandManager.ADMINS_CHECK))
                             .then(CommandManager.literal("stack").executes(ctx -> {
                                 setGlobalMode(ctx.getSource().getServer(), ctx.getSource().getPlayer(), PhobiaMode.STACKING);
                                 return 1;
@@ -285,7 +303,6 @@ public class PhobiaChallengeMod implements ModInitializer {
                                 return 1;
                             })))
                     .then(CommandManager.literal("hud")
-                            .requires(CommandManager.requirePermissionLevel(CommandManager.ADMINS_CHECK))
                             .then(CommandManager.literal("sidebar").executes(ctx -> {
                                 setGlobalHud(ctx.getSource().getServer(), ctx.getSource().getPlayer(), HudPosition.SIDEBAR);
                                 return 1;
@@ -299,19 +316,122 @@ public class PhobiaChallengeMod implements ModInitializer {
                                 return 1;
                             })))
                     .then(CommandManager.literal("add")
-                            .requires(CommandManager.requirePermissionLevel(CommandManager.ADMINS_CHECK))
                             .executes(ctx -> {
                                 triggerNextWaveForAll(ctx.getSource().getServer());
                                 return 1;
                             }))
                     .then(CommandManager.literal("clear")
-                            .requires(CommandManager.requirePermissionLevel(CommandManager.ADMINS_CHECK))
                             .executes(ctx -> {
                                 clearAllPhobiasForAll(ctx.getSource().getServer());
                                 return 1;
                             }))
             );
         });
+    }
+
+    // ==================== МЕНЮ: ДЕЙСТВИЯ И СИНХРОНИЗАЦИЯ ====================
+
+    private static final Map<UUID, List<Integer>> SAVED = new HashMap<>();
+    private static String changedBy = "";
+
+    private void handleAction(MinecraftServer server, ServerPlayerEntity player, int action) {
+        switch (action) {
+            case PhobiaNet.STACK -> setGlobalMode(server, null, PhobiaMode.STACKING);
+            case PhobiaNet.REPLACE -> setGlobalMode(server, null, PhobiaMode.REPLACE);
+            case PhobiaNet.SIDEBAR -> globalHudPosition = HudPosition.SIDEBAR;
+            case PhobiaNet.BOSSBAR -> globalHudPosition = HudPosition.BOSSBAR;
+            case PhobiaNet.ACTIONBAR -> globalHudPosition = HudPosition.ACTIONBAR;
+            case PhobiaNet.MINUS10 -> changeSeconds(-10);
+            case PhobiaNet.MINUS1 -> changeSeconds(-1);
+            case PhobiaNet.PLUS1 -> changeSeconds(1);
+            case PhobiaNet.PLUS10 -> changeSeconds(10);
+            case PhobiaNet.ADD -> triggerNextWaveForAll(server);
+            case PhobiaNet.CLEAR -> clearAllPhobiasForAll(server);
+            default -> { return; }
+        }
+        changedBy = player.getName().getString();
+        syncMenus(server);
+    }
+
+    private void announceToOthers(ServerPlayerEntity owner, PhobiaEntry phobia) {
+        Text message = Text.literal("☠ " + owner.getName().getString() + " получает фобию: " + phobia.name() + " (" + phobia.shortHint() + ")")
+                .styled(style -> style.withColor(Formatting.GOLD)
+                        .withHoverEvent(new HoverEvent.ShowText(Text.literal(phobia.description()))));
+        for (ServerPlayerEntity p : ((ServerWorld) owner.getEntityWorld()).getServer().getPlayerManager().getPlayerList()) {
+            if (p != owner) p.sendMessage(message, false);
+        }
+        owner.sendMessage(message, false);
+    }
+
+    private void showPhobias(ServerPlayerEntity viewer, ServerPlayerEntity target) {
+        if (!ServerPlayNetworking.canSend(viewer, PhobiaNet.Inspect.ID)) return;
+        PlayerPhobiaState state = PLAYER_STATES.get(target.getUuid());
+        List<String> entries = state == null ? List.of() : state.activePhobias.stream()
+                .map(ph -> ph.name() + "\t" + ph.shortHint() + "\t" + ph.description()).toList();
+        ServerPlayNetworking.send(viewer, new PhobiaNet.Inspect(target.getName().getString(), entries));
+    }
+
+    private void changeSeconds(int delta) {
+        int sec = Math.max(MIN_PANIC_SECONDS, Math.min(MAX_PANIC_SECONDS, globalMaxPanicTicks / 20 + delta));
+        globalMaxPanicTicks = sec * 20;
+        for (PlayerPhobiaState state : PLAYER_STATES.values()) {
+            state.panicTicksByPhobiaId.replaceAll((id, ticks) -> Math.min(ticks, globalMaxPanicTicks - 1));
+        }
+    }
+
+    private void syncMenus(MinecraftServer server) {
+        for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
+            if (!ServerPlayNetworking.canSend(p, PhobiaNet.State.ID)) continue;
+            PlayerPhobiaState state = PLAYER_STATES.get(p.getUuid());
+            List<String> names = state == null ? List.of() : state.activePhobias.stream().map(PhobiaEntry::name).toList();
+            ServerPlayNetworking.send(p, new PhobiaNet.State(globalMode.ordinal(), globalHudPosition.ordinal(),
+                    globalMaxPanicTicks / 20, globalNextPhobiaTimer / 20, changedBy, names));
+        }
+    }
+
+    // ==================== СОХРАНЕНИЕ В ПАПКЕ МИРА ====================
+
+    private void save(MinecraftServer server) {
+        Properties data = new Properties();
+        data.setProperty("mode", globalMode.name());
+        data.setProperty("hud", globalHudPosition.name());
+        data.setProperty("panic", String.valueOf(globalMaxPanicTicks));
+        data.setProperty("timer", String.valueOf(globalNextPhobiaTimer));
+        data.setProperty("count", String.valueOf(globalTargetPhobiaCount));
+        Map<UUID, List<Integer>> all = new HashMap<>(SAVED);
+        PLAYER_STATES.forEach((uuid, state) -> all.put(uuid, state.activePhobias.stream().map(PhobiaEntry::id).toList()));
+        all.forEach((uuid, ids) -> data.setProperty("player." + uuid,
+                String.join(",", ids.stream().map(String::valueOf).toList())));
+        Path file = server.getSavePath(WorldSavePath.ROOT).resolve("phobia.properties");
+        try (var out = Files.newOutputStream(file)) {
+            data.store(out, "Phobia Challenge");
+        } catch (IOException e) {
+            LOGGER.error("Не удалось сохранить фобии", e);
+        }
+    }
+
+    private void load(MinecraftServer server) {
+        Path file = server.getSavePath(WorldSavePath.ROOT).resolve("phobia.properties");
+        if (!Files.exists(file)) return;
+        Properties data = new Properties();
+        try (var in = Files.newInputStream(file)) {
+            data.load(in);
+            globalMode = PhobiaMode.valueOf(data.getProperty("mode"));
+            globalHudPosition = HudPosition.valueOf(data.getProperty("hud"));
+            globalMaxPanicTicks = Integer.parseInt(data.getProperty("panic"));
+            globalNextPhobiaTimer = Integer.parseInt(data.getProperty("timer"));
+            globalTargetPhobiaCount = Integer.parseInt(data.getProperty("count"));
+            for (String key : data.stringPropertyNames()) {
+                if (!key.startsWith("player.")) continue;
+                List<Integer> ids = new ArrayList<>();
+                for (String id : data.getProperty(key).split(",")) {
+                    if (!id.isEmpty()) ids.add(Integer.parseInt(id));
+                }
+                SAVED.put(UUID.fromString(key.substring(7)), ids);
+            }
+        } catch (IOException | RuntimeException e) {
+            LOGGER.error("Не удалось загрузить фобии", e);
+        }
     }
 
     private static void resetGlobalState() {
@@ -322,6 +442,8 @@ public class PhobiaChallengeMod implements ModInitializer {
         globalMode = PhobiaMode.STACKING;
         globalHudPosition = HudPosition.SIDEBAR;
         PLAYER_STATES.clear();
+        SAVED.clear();
+        changedBy = "";
     }
 
     private void onServerTick(MinecraftServer server) {
@@ -329,6 +451,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         if (players.isEmpty()) return;
 
         globalTickCounter++;
+        if (globalTickCounter % 10 == 0) syncMenus(server);
 
         // Общий синхронный таймер на 10 минут для всех игроков
         globalNextPhobiaTimer--;
@@ -403,9 +526,9 @@ public class PhobiaChallengeMod implements ModInitializer {
                 int newBucket = currentTicks / 40;
 
                 if (prevBucket != newBucket || currentTicks == tickDelta) {
-                    playSoundTo(
-                            player,
+                    player.playSoundToPlayer(
                             SoundEvents.ENTITY_WARDEN_HEARTBEAT,
+                            SoundCategory.MASTER,
                             0.8f,
                             1.0f + (currentTicks / (float) globalMaxPanicTicks) * 0.5f
                     );
@@ -465,7 +588,7 @@ public class PhobiaChallengeMod implements ModInitializer {
                 // Моментальный выстрел в стратосферу на ~100 блоков вверх с синхронизацией пакета скорости
                 player.setVelocity(player.getVelocity().x, 5.2, player.getVelocity().z);
                 player.networkHandler.sendPacket(new EntityVelocityUpdateS2CPacket(player));
-                playSoundTo(player, SoundEvents.ENTITY_FIREWORK_ROCKET_LAUNCH, 1.0f, 0.7f);
+                player.playSoundToPlayer(SoundEvents.ENTITY_FIREWORK_ROCKET_LAUNCH, SoundCategory.MASTER, 1.0f, 0.7f);
             }
             case LAUNCH_UP -> {
                 player.addVelocity(0, 2.2, 0);
@@ -574,12 +697,6 @@ public class PhobiaChallengeMod implements ModInitializer {
         state.sidebarInitialized = false;
     }
 
-    /** Звук только для одного игрока (через пакет, не зависит от версии метода playSoundToPlayer). */
-    private static void playSoundTo(ServerPlayerEntity p, SoundEvent sound, float volume, float pitch) {
-        p.networkHandler.sendPacket(new PlaySoundS2CPacket(
-                RegistryEntry.of(sound), SoundCategory.MASTER, p.getX(), p.getY(), p.getZ(), volume, pitch, 0L));
-    }
-
     private String buildAsciiProgressBar(float percent, int length) {
         int filled = Math.round(percent * length);
         return "█".repeat(Math.max(0, filled)) + "░".repeat(Math.max(0, length - filled));
@@ -595,6 +712,8 @@ public class PhobiaChallengeMod implements ModInitializer {
         addIncompatible("Орофобия", "Батофобия");
         addIncompatible("Никтофобия", "Фотофобия");
         addIncompatible("Сибофобия", "Глюттофобия");
+        addIncompatible("Гелиофобия", "Спелеофобия");
+        addIncompatible("Селенофобия", "Спелеофобия");
     }
 
     private void addIncompatible(String a, String b) {
@@ -627,6 +746,7 @@ public class PhobiaChallengeMod implements ModInitializer {
     private void assignRandomPhobiaToPlayer(ServerPlayerEntity player, PlayerPhobiaState state, boolean announce) {
         if (ALL_PHOBIAS.isEmpty()) return;
 
+        List<PhobiaEntry> previous = globalMode == PhobiaMode.REPLACE ? new ArrayList<>(state.activePhobias) : List.of();
         if (globalMode == PhobiaMode.REPLACE) {
             state.activePhobias.clear();
             state.panicTicksByPhobiaId.clear();
@@ -648,11 +768,17 @@ public class PhobiaChallengeMod implements ModInitializer {
         }
         if (available.isEmpty()) available.addAll(ALL_PHOBIAS);
 
+        if (available.size() > previous.size()) available.removeAll(previous);
+        // стараемся не выдавать то, что уже есть у другого игрока
+        List<PhobiaEntry> taken = PLAYER_STATES.values().stream().filter(other -> other != state)
+                .flatMap(other -> other.activePhobias.stream()).toList();
+        if (!taken.containsAll(available)) available.removeAll(taken);
         PhobiaEntry chosen = available.get(RANDOM.nextInt(available.size()));
         state.activePhobias.add(chosen);
+        announceToOthers(player, chosen);
 
         if (announce) {
-            playSoundTo(player, SoundEvents.ENTITY_ELDER_GUARDIAN_CURSE, 0.7f, 1.2f);
+            player.playSoundToPlayer(SoundEvents.ENTITY_ELDER_GUARDIAN_CURSE, SoundCategory.MASTER, 0.7f, 1.2f);
             player.sendMessage(Text.literal("==========================================").formatted(Formatting.DARK_RED), false);
             player.sendMessage(Text.literal("⚠ ВАША НОВАЯ ФОБИЯ: ").formatted(Formatting.RED, Formatting.BOLD)
                     .append(Text.literal(chosen.name()).formatted(Formatting.YELLOW, Formatting.BOLD)), false);
@@ -666,6 +792,11 @@ public class PhobiaChallengeMod implements ModInitializer {
 
     private void clearAllPhobiasForAll(MinecraftServer server) {
         globalTargetPhobiaCount = 0;
+        SAVED.clear();
+        for (PlayerPhobiaState any : PLAYER_STATES.values()) {
+            any.activePhobias.clear();
+            any.panicTicksByPhobiaId.clear();
+        }
         globalNextPhobiaTimer = PHOBIA_INTERVAL_TICKS;
         for (ServerPlayerEntity p : server.getPlayerManager().getPlayerList()) {
             PlayerPhobiaState state = PLAYER_STATES.get(p.getUuid());
@@ -692,7 +823,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             }
         }
         if (reopenMenu && sender != null) {
-            playSoundTo(sender, SoundEvents.UI_BUTTON_CLICK.value(), 0.6f, 1.2f);
+            sender.playSoundToPlayer(SoundEvents.UI_BUTTON_CLICK.value(), SoundCategory.MASTER, 0.6f, 1.2f);
             sendMainMenu(sender);
         }
     }
@@ -718,7 +849,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             }
         }
         if (sender != null) {
-            playSoundTo(sender, SoundEvents.UI_BUTTON_CLICK.value(), 0.6f, 1.2f);
+            sender.playSoundToPlayer(SoundEvents.UI_BUTTON_CLICK.value(), SoundCategory.MASTER, 0.6f, 1.2f);
             sendMainMenu(sender);
         }
     }
@@ -732,7 +863,7 @@ public class PhobiaChallengeMod implements ModInitializer {
             }
         }
         if (sender != null) {
-            playSoundTo(sender, SoundEvents.UI_BUTTON_CLICK.value(), 0.6f, 1.2f);
+            sender.playSoundToPlayer(SoundEvents.UI_BUTTON_CLICK.value(), SoundCategory.MASTER, 0.6f, 1.2f);
             sendMainMenu(sender);
         }
     }
@@ -795,7 +926,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         }
 
         sliderRow.append(Text.literal("] ").formatted(Formatting.DARK_GRAY))
-                .append(makeClickableButton("[+1с]", "/phobia time slider " + plus1, Formatting.GREEN, "Увеличить на 1 секунду"))
+                .append(makeClickableButton("[+1с]", "/phobia time slider " + plus1, Formatting.GREEN, "Уменьшить на 1 секунду"))
                 .append(Text.literal(" "))
                 .append(makeClickableButton("[+10с»]", "/phobia time slider " + plus10, Formatting.DARK_GREEN, "Увеличить на 10 секунд"))
                 .append(Text.literal(" -> ").formatted(Formatting.GRAY))
@@ -1056,12 +1187,7 @@ public class PhobiaChallengeMod implements ModInitializer {
         });
         add("Пнигофобия", "Ныряние", "Боязнь удушья! Не ныряйте под воду с головой!", Entity::isSubmergedInWater);
         add("Термофобия", "Жара/Незер", "Боязнь жары! Не находитесь в пустыне или Незере!", p -> p.getEntityWorld().getRegistryKey() == World.NETHER || p.getEntityWorld().getBiome(p.getBlockPos()).matchesKey(BiomeKeys.DESERT));
-        add("Психрофобия", "Мороз/Тайга", "Боязнь мороза! Не находитесь в снежных биомах!", p -> {
-            var biome = p.getEntityWorld().getBiome(p.getBlockPos());
-            return biome.matchesKey(BiomeKeys.SNOWY_PLAINS) || biome.matchesKey(BiomeKeys.SNOWY_TAIGA)
-                    || biome.matchesKey(BiomeKeys.TAIGA) || biome.matchesKey(BiomeKeys.ICE_SPIKES)
-                    || biome.matchesKey(BiomeKeys.SNOWY_SLOPES) || biome.matchesKey(BiomeKeys.GROVE);
-        });
+        add("Психрофобия", "Мороз/Тайга", "Боязнь мороза! Не находитесь в снежных биомах!", p -> p.getEntityWorld().getBiome(p.getBlockPos()).matchesKey(BiomeKeys.SNOWY_PLAINS) || p.getEntityWorld().getBiome(p.getBlockPos()).matchesKey(BiomeKeys.TAIGA));
         add("Амаксофобия", "Транспорт", "Боязнь транспорта! Не садитесь в лодки, вагонетки и на лошадей!", Entity::hasVehicle);
         add("Механофобия", "Печки/Поршни", "Боязнь механизмов! Не подходите к печкам и поршням!", p -> hasBlockNearby(p, Blocks.FURNACE, 3) || hasBlockNearby(p, Blocks.PISTON, 3));
         add("Клептофобия", "Сундуки/Бочки", "Боязнь кражи! Не подходите к сундукам и бочкам!", p -> hasBlockNearby(p, Blocks.CHEST, 4) || hasBlockNearby(p, Blocks.BARREL, 4));
